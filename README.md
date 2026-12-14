@@ -119,6 +119,62 @@ The `curl` processor owns its security posture explicitly:
 
 (Same variants exist for YAML, TOML, XML, and Tile drivers.)
 
+### Shared data snapshots
+
+Use a programmatic `DataDirective[T]` when several views filter or render
+the same parsed rows. For example, a list and a search tree can share a
+single catalog by passing the same `*DataSource[string]` to both directives.
+
+```go
+catalog := &ivy.DataSource[string]{
+    TTL: time.Minute,
+    Provider: func(context.Context) ([]string, error) {
+        return []string{"apple", "pear", "plum"}, nil
+    },
+}
+list := ivy.DataDirective[string]{
+    Target: "fruit", Source: catalog,
+    Renderer: func(rows []string) ([]byte, error) {
+        return []byte(strings.Join(rows, ", ")), nil
+    },
+}
+search := list
+search.Keys = []string{"prefix"}
+search.Filter = func(p map[string]string) (func(string) bool, error) {
+    return func(s string) bool { return strings.HasPrefix(s, p["prefix"]) }, nil
+}
+```
+
+Pass each directive directly to a tree constructor or `Tree.Set`. Use
+`ivy.NewTileTree[ivy.Directive]` to mix directive types. Run the
+[complete example](data_directive_test.go) with
+`go test -run '^ExampleDataDirective$' .`.
+
+- **Queries.** Only `GetWithContext` at the target runs the processor, even
+  with no keys. It replaces the inherited bytes. Plain `Get` and descent
+  to children use the static base. Each filter gets a fresh map of declared
+  keys present in `RealizeContext.Params` and can reject input before loading.
+  Omit the filter or return a nil predicate to select all rows. The renderer
+  can sort its private slice. Nested references remain read-only. Neither
+  filtered rows nor rendered bytes enter either cache.
+- **Ownership.** Configure callbacks for concurrent use. A source pointer
+  represents one dataset across paths, trees and builder calls. Use separate
+  sources for different access scopes. A forest refresh reusing a source
+  retains its snapshot. Call `catalog.Invalidate()` to detach it explicitly.
+  Existing waiters finish on the old load, which cannot replace or evict
+  a newer snapshot.
+- **Shared loads.** Positive TTL starts when the provider succeeds. The
+  first miss starts one load with a fresh background context and a
+  `LoadTimeout` deadline (default 10 seconds). Each caller can cancel its
+  own wait. Errors, timeouts and provider panics (`ivy.ErrDataProviderPanic`)
+  permit retry. Timeout releases waiters and discards late results. Providers
+  must honor cancellation to stop their own work.
+- **Direct loads.** With nonpositive TTL or
+  `rc.Context = ivy.WithDataCacheBypass(ctx)`, each call runs synchronously
+  under the caller's context and deadline. It skips sharing and leaves any
+  existing snapshot untouched. Tree evaluation modes still govern the
+  static base independently.
+
 ### Direct subtree mounting and mixed modes
 
 Use `root.Graft(path, source)` to insert or replace an entire subtree at a
