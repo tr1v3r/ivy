@@ -50,12 +50,17 @@ func (s *DataSource[T]) Invalidate() {
 }
 
 func (s *DataSource[T]) provide(ctx context.Context) (rows []T, err error) {
+	// With GODEBUG=panicnil=1, recover returns nil even for panic(nil).
+	returned := false
 	defer func() {
-		if recover() != nil {
+		if !returned {
+			_ = recover()
 			rows, err = nil, ErrDataProviderPanic
 		}
 	}()
-	return s.Provider(ctx)
+	rows, err = s.Provider(ctx)
+	returned = true
+	return rows, err
 }
 
 func (s *DataSource[T]) load(ctx context.Context) ([]T, error) {

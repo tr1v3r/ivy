@@ -172,3 +172,56 @@ func TestDataSourceTimeoutAndRetry(t *testing.T) {
 		check()
 	})
 }
+
+func TestDataSourceLegacyNilPanic(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	calls := 0
+	source := &DataSource[int]{TTL: time.Hour, Provider: func(context.Context) ([]int, error) {
+		calls++
+		if calls == 1 {
+			panic(nil)
+		}
+		return []int{42}, nil
+	}}
+	if rows, err := source.load(t.Context()); !errors.Is(err, ErrDataProviderPanic) || rows != nil {
+		t.Errorf("panic = %v, %v", rows, err)
+	}
+	for range 2 {
+		if rows, err := source.load(t.Context()); err != nil || !slices.Equal(rows, []int{42}) || calls != 2 {
+			t.Fatalf("retry = %v, %v, calls %d", rows, err, calls)
+		}
+	}
+}
+
+func TestDataSourceDetachedTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		source := &DataSource[int32]{TTL: time.Hour, LoadTimeout: time.Second, Provider: func(context.Context) ([]int32, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				<-release
+			}
+			return []int32{n}, nil
+		}}
+		old := make(chan error, 1)
+		go func() { _, err := source.load(t.Context()); old <- err }()
+		synctest.Wait()
+		source.Invalidate()
+		fresh := func() {
+			t.Helper()
+			rows, err := source.load(t.Context())
+			if err != nil || !slices.Equal(rows, []int32{2}) {
+				t.Errorf("new generation = %v, %v", rows, err)
+			}
+		}
+		fresh()
+		if err := <-old; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("detached load = %v", err)
+		}
+		fresh()
+		close(release)
+		synctest.Wait()
+		fresh()
+	})
+}

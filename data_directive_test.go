@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tr1v3r/ivy"
@@ -136,4 +137,136 @@ func TestDataDirectiveErrors(t *testing.T) {
 	if _, err := d.Processors()[0].Process(nil, nil); !errors.Is(err, ivy.ErrDataProviderPanic) {
 		t.Fatalf("provider = %v", err)
 	}
+}
+
+func TestDataDirectiveCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cancelAt int
+	}{
+		{"before filter", -1}, {"in filter", 0}, {"first row", 1}, {"last row", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var loads atomic.Int32
+			prepared, rendered := false, false
+			scanned := 0
+			d := ivy.DataDirective[int]{
+				Target: "items",
+				Source: &ivy.DataSource[int]{TTL: time.Minute, Provider: func(context.Context) ([]int, error) {
+					loads.Add(1)
+					return []int{1, 2, 3}, nil
+				}},
+				Filter: func(map[string]string) (func(int) bool, error) {
+					prepared = true
+					if tc.cancelAt == 0 {
+						cancel()
+					}
+					return func(row int) bool {
+						scanned++
+						if row == tc.cancelAt {
+							cancel()
+						}
+						return true
+					}, nil
+				},
+				Renderer: func([]int) ([]byte, error) { rendered = true; return []byte("unexpected"), nil },
+			}
+			tree, err := ivy.NewTileTree("catalog", "", d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.cancelAt < 0 {
+				cancel()
+			}
+			got, err := tree.GetWithContext(&driver.RealizeContext{Context: ctx}, "items")
+			var wantLoads int32
+			if tc.cancelAt > 0 {
+				wantLoads = 1
+			}
+			if !errors.Is(err, context.Canceled) || got != nil || rendered ||
+				prepared != (tc.cancelAt >= 0) || scanned != max(tc.cancelAt, 0) || loads.Load() != wantLoads {
+				t.Fatalf("got %q, err %v, prepared %v, loads %d, scanned %d, rendered %v", got, err, prepared, loads.Load(), scanned, rendered)
+			}
+		})
+	}
+}
+
+func TestDataDirectiveCombinedParams(t *testing.T) {
+	d := ivy.DataDirective[string]{
+		Keys:   []string{"empty", "absent"},
+		Source: &ivy.DataSource[string]{Provider: func(context.Context) ([]string, error) { return []string{"ok"}, nil }},
+		Filter: func(params map[string]string) (func(string) bool, error) {
+			if v, ok := params["empty"]; !ok || v != "" || len(params) != 1 {
+				t.Fatalf("unexpected params %v", params)
+			}
+			params["other"] = "changed"
+			return nil, nil
+		},
+		Renderer: func(rows []string) ([]byte, error) { return []byte(rows[0]), nil },
+	}
+	chain := driver.CombineProcessor(d.Processors()...)
+	tree, err := ivy.NewLazyTileTree("catalog", "base", ivy.NewDirective("items", chain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := &driver.RealizeContext{Params: map[string]string{"empty": "", "other": "private"}}
+	if got, err := tree.GetWithContext(rc, "items"); err != nil || string(got) != "ok" || rc.Params["other"] != "private" {
+		t.Fatalf("got %q, err %v, params %v", got, err, rc.Params)
+	}
+	if got, err := tree.Get("items"); err != nil || string(got) != "base" {
+		t.Fatalf("static = %q, %v", got, err)
+	}
+}
+
+func TestDataDirectiveBypassAndFollowerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		source := &ivy.DataSource[string]{TTL: time.Hour, Provider: func(ctx context.Context) ([]string, error) {
+			if calls.Add(1) == 1 {
+				select {
+				case <-release:
+					return []string{"shared"}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return []string{"direct"}, nil
+		}}
+		d := ivy.DataDirective[string]{Target: "items", Source: source, Renderer: func(rows []string) ([]byte, error) { return []byte(rows[0]), nil }}
+		first, err := ivy.NewLazyInstantTileTree("first", "", d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := ivy.NewLazyCacheTileTree("second", "", time.Hour, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := func(ctx context.Context, tree ivy.Tree, want string) {
+			got, err := tree.GetWithContext(&driver.RealizeContext{Context: ctx}, "items")
+			if err != nil || string(got) != want {
+				t.Errorf("got %q, %v, want %q", got, err, want)
+			}
+		}
+		go query(t.Context(), first, "shared")
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := second.GetWithContext(&driver.RealizeContext{Context: ctx}, "items"); done <- err }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("follower = %v", err)
+		}
+		query(ivy.WithDataCacheBypass(t.Context()), second, "direct")
+		close(release)
+		synctest.Wait()
+		query(t.Context(), second, "shared")
+		if calls.Load() != 2 {
+			t.Errorf("provider ran %d times", calls.Load())
+		}
+	})
 }

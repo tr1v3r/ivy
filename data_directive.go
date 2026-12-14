@@ -47,6 +47,9 @@ func (d DataDirective[T]) process(rc *driver.RealizeContext, _ []byte) ([]byte, 
 	if rc != nil && rc.Context != nil {
 		ctx = rc.Context
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var match func(T) bool
 	if d.Filter != nil {
 		params := make(map[string]string, len(d.Keys))
@@ -69,9 +72,15 @@ func (d DataDirective[T]) process(rc *driver.RealizeContext, _ []byte) ([]byte, 
 	}
 	selected := make([]T, 0, len(rows))
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if match == nil || match(row) {
 			selected = append(selected, row)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return d.Renderer(selected)
 }
