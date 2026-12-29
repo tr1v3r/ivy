@@ -25,25 +25,20 @@ func (d DelimiterPathParser) WithDelimiter(delimiter string) *DelimiterPathParse
 
 // GetLevel returns the number of path segments; empty paths are level 0.
 func (d *DelimiterPathParser) GetLevel(path string) int {
-	if path = strings.Trim(strings.TrimSpace(path), d.delimiter); path != "" {
-		return len(strings.Split(path, d.delimiter))
-	}
-	return 0
+	segments, _ := d.ParseSegments(path)
+	return len(segments)
 }
 
 // GetNameByLevel returns the segment at the given 1-based level, or "" when
 // the level is out of range — including level <= 0, which never panics.
 func (d *DelimiterPathParser) GetNameByLevel(path string, level int) string {
-	if path = strings.Trim(strings.TrimSpace(path), d.delimiter); path != "" {
-		return d.getName(strings.Split(path, d.delimiter), level-1)
-	}
-	return ""
+	segments, _ := d.ParseSegments(path)
+	return d.getName(segments, level-1)
 }
 
 // ParseSegments splits path into its segments in one pass, exactly as the
-// per-call lookups see them: surrounding whitespace and delimiter runs at
-// both ends are trimmed (Trim cutset semantics — for multi-character
-// delimiters the whole delimiter acts as a cutset, matching GetLevel),
+// per-call lookups see them: surrounding whitespace and runs of complete
+// delimiters at both ends are trimmed ("a->b-" keeps "b-" for "->"),
 // while interior segments are returned verbatim, including empty ones
 // ("/a//b" → ["a", "", "b"]).
 //
@@ -52,7 +47,16 @@ func (d *DelimiterPathParser) GetNameByLevel(path string, level int) string {
 // query and index the slice per tree level. ok is always true for
 // delimiter parsers.
 func (d *DelimiterPathParser) ParseSegments(path string) ([]string, bool) {
-	if path = strings.Trim(strings.TrimSpace(path), d.delimiter); path != "" {
+	path = strings.TrimSpace(path)
+	if d.delimiter != "" {
+		for strings.HasPrefix(path, d.delimiter) {
+			path = path[len(d.delimiter):]
+		}
+		for strings.HasSuffix(path, d.delimiter) {
+			path = path[:len(path)-len(d.delimiter)]
+		}
+	}
+	if path != "" {
 		return strings.Split(path, d.delimiter), true
 	}
 	return nil, true

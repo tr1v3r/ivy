@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -57,6 +58,34 @@ func TestParseSegmentsAgreesWithPerCallLookups(t *testing.T) {
 				if got, want := name, p.GetNameByLevel(path, level); got != want {
 					t.Errorf("delimiter %q path %q level %d: segment=%q, GetNameByLevel=%q", delim, path, level, got, want)
 				}
+			}
+		}
+	}
+}
+
+func TestDelimiterPathParserTrimsWholeDelimiters(t *testing.T) {
+	for _, tt := range []struct {
+		delimiter, path string
+		want            []string
+	}{
+		{"->", "a->b-", []string{"a", "b-"}},
+		{"->", " ->->>a->->b-->-> ", []string{">a", "", "b-"}},
+		{"::", ":::a::b:::", []string{":a", "b:"}},
+		{"::", ":", []string{":"}},
+		{"::", "::::", nil},
+		{"/", "//a//b//", []string{"a", "", "b"}},
+		{"", " ab ", []string{"a", "b"}},
+	} {
+		p := new(DelimiterPathParser).WithDelimiter(tt.delimiter)
+		if got, ok := p.ParseSegments(tt.path); !ok || !slices.Equal(got, tt.want) {
+			t.Errorf("ParseSegments(%q) = %q, %v; want %q, true", tt.path, got, ok, tt.want)
+		}
+		if got := p.GetLevel(tt.path); got != len(tt.want) {
+			t.Errorf("GetLevel(%q) = %d, want %d", tt.path, got, len(tt.want))
+		}
+		for i, want := range tt.want {
+			if got := p.GetNameByLevel(tt.path, i+1); got != want {
+				t.Errorf("GetNameByLevel(%q, %d) = %q, want %q", tt.path, i+1, got, want)
 			}
 		}
 	}
