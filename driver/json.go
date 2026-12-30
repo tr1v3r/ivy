@@ -82,6 +82,10 @@ func (op *JSONProcessor) CreatedAt() time.Time { return op.C }
 
 // Load populates the processor from its JSON serialization.
 func (op *JSONProcessor) Load(data []byte) error {
+	// Unmarshaling null into a struct silently leaves it unchanged.
+	if bytes.Equal(bytes.Trim(data, " \t\r\n"), []byte("null")) {
+		return fmt.Errorf("json processor cannot be null")
+	}
 	if err := json.Unmarshal(data, op); err != nil {
 		return fmt.Errorf("unmarshal fail: %w", err)
 	}
